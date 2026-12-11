@@ -1,0 +1,42 @@
+services: 
+
+  rabbitmq:
+    image: rabbitmq:3-management 
+    restart: unless-stopped                 # перезапускать при сбое
+    ports:                                  # проброс портов
+      - "5672:5672"                         # AMQP — web и worker подключаются к брокеру
+      - "15672:15672"
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq
+    healthcheck:                            # проверка, что брокер реально работает
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"] 
+      interval: 10s                         # проверять каждые 10 секунд
+      timeout: 5s                           # одна проверка не дольше 5 секунд
+      retries: 5                            # после 5 неудач — статус unhealthy
+
+  web:
+    build: ./web
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    environment:                            # переменные окружения для кода
+      RABBITMQ_URL: amqp://guest:guest@rabbitmq:5672/ 
+      QUEUE_NAME: votes                     # куда web кладёт голоса
+      RESULT_QUEUE_NAME: results            # откуда web читает результаты
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+        
+  worker: 
+    build: ./worker 
+    restart: unless-stopped 
+    environment: 
+      RABBITMQ_URL: amqp://guest:guest@rabbitmq:5672/ 
+      QUEUE_NAME: votes 
+      RESULT_QUEUE_NAME: results  
+    depends_on:
+      rabbitmq:
+        condition: service_healthy 
+
+volumes: 
+  rabbitmq_data: 
