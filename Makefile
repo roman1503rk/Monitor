@@ -1,21 +1,7 @@
-obj-m += tsulab_workqueue.o
-
-KDIR ?= /lib/modules/$(shell uname -r)/build
-PWD  := $(shell pwd)
+obj-m += myzero.o
 
 all:
-	$(MAKE) -C $(KDIR) M=$(PWD) modules
+	make -C /lib/modules/$(shell uname -r)/build M=$(PWD) modules
 
 clean:
-	$(MAKE) -C $(KDIR) M=$(PWD) clean
-
-load:
-	sudo insmod tsulab_workqueue.ko
-
-unload:
-	sudo rmmod tsulab_workqueue
-
-log:
-	sudo dmesg | tail -n 50
-
-.PHONY: all clean load unload log
+	make -C /lib/modules/$(shell uname -r)/build M=$(PWD) clean
