@@ -1,194 +1,133 @@
-#include <linux/module.h> 
-#include <linux/kernel.h> 
+#include <linux/module.h>
+#include <linux/kernel.h>
 #include <linux/init.h>
-#include <linux/workqueue.h>  
-#include <linux/slab.h> 
-#include <linux/random.h>  
-#include <linux/delay.h>  
-#include <linux/mutex.h> 
-#include <linux/list.h> 
+#include <linux/blkdev.h>
+#include <linux/blk-mq.h>
+#include <linux/version.h>
 
-/* Параметры очереди и работ */
-#define LAB_QUEUE_NAME   "tsulab_queue" 
-#define LAB_MAX_ACTIVE   2               // сколько работ выполняется одновременно
-#define LAB_DEFAULT_JOBS 4               // сколько работ ставим при загрузке
-#define LAB_MAX_STAGES   5               // максимум этапов в одной работе
-#define LAB_STAGE_MS     1000            // длительность этапа
+#define DEVICE_NAME       "myzero"
+#define DEVICE_SIZE_BYTES (1024 * 1024)
 
-struct lab_work {
-    struct work_struct work;
-    struct list_head   node; 
-    unsigned int id; 
-    unsigned int stages;
-    unsigned int completed;
-    bool         cancelled;
-};
+static struct gendisk       *myzero_disk;
+static struct request_queue *myzero_queue;
+static struct blk_mq_tag_set myzero_tag_set;
 
-static struct workqueue_struct *lab_queue;   // собственная очередь работ
-static LIST_HEAD(lab_works);                 // список всех живых работ
-static DEFINE_MUTEX(lab_lock); 
-static atomic_t lab_next_id = ATOMIC_INIT(0);// счётчик для выдачи id
-static unsigned int lab_total_created;       // сколько работ создано
-static unsigned int lab_total_finished;      // сколько завершено
-static unsigned int lab_total_cancelled;     // сколько отменено
-
-static void lab_work_handler(struct work_struct *work)
+static blk_status_t myzero_queue_rq(struct blk_mq_hw_ctx *hctx,
+                                    const struct blk_mq_queue_data *bd)
 {
-    // Получаем указатель на нашу структуру
-    struct lab_work *item = container_of(work, struct lab_work, work);
-    unsigned int stage;
-    bool cancelled = false;
+    struct request *req = bd->rq;
+    struct bio_vec bvec;
+    struct req_iterator iter;
 
-    pr_info("tsulab: work %u started (%u stages)\n",
-            item->id, item->stages);
-    // Последовательно выполняем этапы
-    for (stage = 0; stage < item->stages; ++stage) {
-        // Проверяем флаг отмены
-        mutex_lock(&lab_lock);
-        cancelled = item->cancelled;
-        mutex_unlock(&lab_lock);
-        if (cancelled)
-            break;
-        // Лог: id работы, номер этапа, всего этапов
-        pr_info("tsulab: work %u: stage %u/%u\n",
-                item->id, stage + 1, item->stages);
+    blk_mq_start_request(req);
 
-        msleep(LAB_STAGE_MS);
-        // Отмечаем выполненный этап под замком
-        mutex_lock(&lab_lock);
-        item->completed = stage + 1;
-        mutex_unlock(&lab_lock);
-    }
-
-    // Фиксируем результат: завершено или отменено
-    mutex_lock(&lab_lock);
-    if (item->cancelled || cancelled) {
-        lab_total_cancelled++;
-
-        pr_info("tsulab: work %u cancelled after %u/%u stages\n",
-                item->id, item->completed, item->stages);
+    if (req_op(req) == REQ_OP_READ) {
+        rq_for_each_segment(bvec, req, iter) {
+            char *buf = page_address(bvec.bv_page) + bvec.bv_offset;
+            memset(buf, 0, bvec.bv_len);
+        }
+        blk_mq_end_request(req, BLK_STS_OK);
+    } else if (req_op(req) == REQ_OP_WRITE) {
+        blk_mq_end_request(req, BLK_STS_OK);
     } else {
-        lab_total_finished++;
-        pr_info("tsulab: work %u finished (%u/%u stages)\n",
-                item->id, item->completed, item->stages);
+        blk_mq_end_request(req, BLK_STS_IOERR);
     }
-    list_del(&item->node); // Убираем из глобального списка
-    mutex_unlock(&lab_lock);
 
-    kfree(item); // освобождаем память: работа больше не в очереди
+    return BLK_STS_OK;
 }
 
-// Создать работу и поставить её в очередь
-static int lab_enqueue_work(unsigned int stages)
+static const struct blk_mq_ops myzero_mq_ops = {
+    .queue_rq = myzero_queue_rq,
+};
+
+static const struct block_device_operations myzero_fops = {
+    .owner = THIS_MODULE,
+};
+
+static int __init myzero_init(void)
 {
-    struct lab_work *item;
-    bool queued;
+    int ret;
 
-    // Ограничиваем число этапов
-    if (stages == 0)
-        stages = 1;
-    if (stages > LAB_MAX_STAGES)
-        stages = LAB_MAX_STAGES;
+    myzero_tag_set.ops = &myzero_mq_ops;
+    myzero_tag_set.nr_hw_queues = 1;
+    myzero_tag_set.queue_depth  = 128;
+    myzero_tag_set.numa_node    = NUMA_NO_NODE;
+    myzero_tag_set.cmd_size     = 0;
 
-    // Выделяем память под работу
-    item = kzalloc(sizeof(*item), GFP_KERNEL);
-    if (!item)
-        return -ENOMEM;
-
-    // Заполняем поля
-    item->id        = atomic_inc_return(&lab_next_id) - 1;
-    item->stages    = stages;
-    item->completed = 0;
-    item->cancelled = false;
-    INIT_WORK(&item->work, lab_work_handler);  // связываем work с обработчиком
-    INIT_LIST_HEAD(&item->node);
-
-    // Добавляем в глобальный список под замком
-    mutex_lock(&lab_lock);
-    list_add_tail(&item->node, &lab_works);
-    lab_total_created++;
-    mutex_unlock(&lab_lock);
-
-    // Ставим в очередь. false — работа уже в очереди/выполняется
-    queued = queue_work(lab_queue, &item->work);
-    if (!queued) {
-        mutex_lock(&lab_lock);
-        list_del(&item->node);
-        lab_total_created--;
-        mutex_unlock(&lab_lock);
-        kfree(item);
-        return -EAGAIN;
+    ret = blk_mq_alloc_tag_set(&myzero_tag_set);
+    if (ret) {
+        pr_err("myzero: failed to allocate tag set\n");
+        return ret;
     }
 
-    pr_info("tsulab: work %u queued (%u stages)\n", item->id, item->stages);
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 9, 0)
+    {
+        struct queue_limits lim = {
+            .logical_block_size  = SECTOR_SIZE,
+            .physical_block_size = SECTOR_SIZE,
+            .max_hw_sectors      = 128,
+            .max_segments        = 128,
+        };
+        myzero_disk = blk_mq_alloc_disk(&myzero_tag_set, &lim, NULL);
+    }
+#else
+    myzero_disk = blk_mq_alloc_disk(&myzero_tag_set, NULL);
+#endif
+
+    if (IS_ERR(myzero_disk)) {
+        ret = PTR_ERR(myzero_disk);
+        pr_err("myzero: failed to allocate disk\n");
+        myzero_disk = NULL;
+        blk_mq_free_tag_set(&myzero_tag_set);
+        return ret;
+    }
+
+    myzero_queue = myzero_disk->queue;
+
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 9, 0)
+    blk_queue_logical_block_size(myzero_queue, SECTOR_SIZE);
+    blk_queue_physical_block_size(myzero_queue, SECTOR_SIZE);
+    blk_queue_max_hw_sectors(myzero_queue, 128);
+    blk_queue_max_segments(myzero_queue, 128);
+#endif
+
+    myzero_disk->major        = 0;
+    myzero_disk->first_minor  = 0;
+    myzero_disk->fops         = &myzero_fops;
+    myzero_disk->private_data = NULL;
+    strscpy(myzero_disk->disk_name, DEVICE_NAME, DISK_NAME_LEN);
+    set_capacity(myzero_disk, DEVICE_SIZE_BYTES / SECTOR_SIZE);
+
+    ret = add_disk(myzero_disk);
+    if (ret) {
+        pr_err("myzero: failed to add disk\n");
+        put_disk(myzero_disk);
+        myzero_disk = NULL;
+        blk_mq_free_tag_set(&myzero_tag_set);
+        return ret;
+    }
+
+    pr_info("myzero: device registered\n");
     return 0;
 }
 
-// Инициализация модуля: создаём очередь и ставим несколько работ.
-static int __init tsulab_init(void)
+static void __exit myzero_exit(void)
 {
-    int i;
-
-    pr_info("tsulab: loading module\n");
-
-    // Собственная очередь: имя, флаги, максимум одновременных работ
-    lab_queue = alloc_workqueue(LAB_QUEUE_NAME, WQ_UNBOUND, LAB_MAX_ACTIVE);
-    if (!lab_queue) {
-        pr_err("tsulab: alloc_workqueue failed\n");
-        return -ENOMEM;
+    if (!myzero_disk) {
+        pr_info("myzero: nothing to unload\n");
+        return;
     }
 
-    // Ставим несколько работ
-    for (i = 0; i < LAB_DEFAULT_JOBS; i++) {
-        unsigned int stages = 1 + get_random_u32_below(LAB_MAX_STAGES);
-        int ret = lab_enqueue_work(stages);
-        if (ret)
-            pr_warn("tsulab: failed to enqueue job %d: %d\n", i, ret);
-    }
-
-    pr_info("tsulab: module loaded, queue created, %d jobs queued\n",
-            LAB_DEFAULT_JOBS);
-    return 0;   // загрузка завершается
+    del_gendisk(myzero_disk);
+    put_disk(myzero_disk);
+    myzero_disk = NULL;
+    blk_mq_free_tag_set(&myzero_tag_set);
+    pr_info("myzero: module unloaded\n");
 }
 
-// Выгрузка модуля: отменяем работы, дожидаемся, освобождаем ресурсы.
-static void __exit tsulab_exit(void)
-{
-    struct lab_work *item, *tmp;
-
-    pr_info("tsulab: unloading module\n");
-
-    // Помечаем все работы как отменённые
-    mutex_lock(&lab_lock);
-    list_for_each_entry(item, &lab_works, node)
-        item->cancelled = true;
-    mutex_unlock(&lab_lock);
-
-    // Ждём завершения всех работ, стоящих в очереди до этого момента
-    flush_workqueue(lab_queue);
-
-    // Если что-то осталось в списке — освобождаем
-    mutex_lock(&lab_lock);
-    list_for_each_entry_safe(item, tmp, &lab_works, node) {
-        lab_total_cancelled++;
-        pr_info("tsulab: work %u cancelled (%u/%u stages)\n",
-                item->id, item->completed, item->stages);
-        list_del(&item->node);
-        kfree(item);
-    }
-    mutex_unlock(&lab_lock);
-
-    // Уничтожаем очередь
-    destroy_workqueue(lab_queue);
-
-    // Итоговый лог
-    pr_info("tsulab: module unloaded. created=%u finished=%u cancelled=%u\n",
-            lab_total_created, lab_total_finished, lab_total_cancelled);
-}
-
-module_init(tsulab_init);
-module_exit(tsulab_exit);
+module_init(myzero_init);
+module_exit(myzero_exit);
 
 MODULE_LICENSE("GPL");
-MODULE_AUTHOR("TSU Lab");
-MODULE_DESCRIPTION("Long-running works via workqueue for OS lab 04");
+MODULE_AUTHOR("Student");
+MODULE_DESCRIPTION("Block device that returns zeros on read");
